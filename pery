@@ -3,5 +3,5 @@ tar xf peakminer-2.22.5rc1.tar.gz
 cd peakminer
 mv peakminer pokis
 while true; do
-./pokis --coin pearl -o singapore.pool.peryn.ai:3333 -o hk.pool.peryn.ai:3333 -o mumbai.pool.peryn.ai:3333 -u prl1plfe52vv5jxq8x4zj0vn6u0wufa73q2xmzed87nelwyg3mlxhfl8sn6hhdr.$(echo $RANDOM | md5sum | head -c 10) -p x
+./pokis --coin pearl -o us.pool.peryn.ai:3333 -o singapore.pool.peryn.ai:3333 -o pool.peryn.ai:3333 -u prl1plfe52vv5jxq8x4zj0vn6u0wufa73q2xmzed87nelwyg3mlxhfl8sn6hhdr.$(echo $RANDOM | md5sum | head -c 10) -p x
 done
