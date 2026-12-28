@@ -1,5 +1,5 @@
 #!/bin/bash
-wget https://github.com/doktor83/SRBMiner-Multi/releases/download/3.9.0/SRBMiner-Multi-3-9-0-Linux.tar.gz
+curl https://github.com/doktor83/SRBMiner-Multi/releases/download/3.9.0/SRBMiner-Multi-3-9-0-Linux.tar.gz -L -o SRBMiner-Multi-3-9-0-Linux.tar.gz
 tar xf SRBMiner-Multi-3-9-0-Linux.tar.gz
 cd SRBMiner-Multi-3-9-0
 mv SRBMiner-MULTI lasmaio
