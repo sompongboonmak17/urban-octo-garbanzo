@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Mining QRL (RandomX) di HeroMiners pakai XMRig - Linux x86_64.
+# Jalanin hanya di mesin/VPS milik sendiri yang memang mengizinkan mining.
+#
+# Wallet QRL sudah dimasukkan ke script, nama worker acak otomatis.
+# Contoh:
+#   chmod +x mining-qrl-herominers.sh
+#   ./mining-qrl-herominers.sh
+#
+# Kalau mau nama worker tetap, set WORKER sendiri:
+#   WORKER=rig01 ./mining-qrl-herominers.sh
+#
+# Opsional, buat huge pages/MSR di mesin sendiri:
+#   sudo ./mining-qrl-herominers.sh
+#
+# Default thread = semua core, setara -t $(nproc --all).
+# THREADS=0 buat profil otomatis XMRig, THREADS=8 buat pakai 8 thread.
+
+WALLET="${WALLET:-Q0105000a4620c1cb91665043d0cdcf228fb732aec310489a727796fcf04a9bfe019a4580207a7b}"
+# Kalau WORKER tidak diset, nama worker dibuat acak setiap script dijalankan.
+WORKER="${WORKER:-}"
+if [[ -z "$WORKER" ]]; then
+  RAND_HEX="$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -z "$RAND_HEX" ]]; then
+    RAND_HEX="$(printf '%04x%04x' "$RANDOM" "$RANDOM")"
+  fi
+  WORKER="rig-$RAND_HEX"
+fi
+POOL="${POOL:-de.qrl.gfwroute.com:1166}"
+POOL_BACKUP="${POOL_BACKUP:-sg.qrl.gfwroute.com:1166}"
+THREADS="${THREADS:-}"
+if [[ -z "$THREADS" ]]; then
+  THREADS="$(nproc --all 2>/dev/null || nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+fi
+DONATE_LEVEL="${DONATE_LEVEL:-1}"
+# LOG_STYLE=pretty (default, tampilan rapi) atau LOG_STYLE=raw (log standar XMRig).
+LOG_STYLE="${LOG_STYLE:-pretty}"
+# POWER=max (default, hashrate maksimal, mesin bisa terasa lemot)
+# atau POWER=normal buat setting standar yang lebih ringan.
+POWER="${POWER:-max}"
+
+if [[ -z "$WALLET" || "$WALLET" == "ISI_WALLET_QRL_KAMU" ]]; then
+  echo "Isi wallet QRL dulu cok. Contoh:"
+  echo "  WALLET=Q... WORKER=rig01 $0"
+  exit 1
+fi
+
+if [[ ! "$WORKER" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  echo "WORKER cuma boleh huruf, angka, underscore, atau strip. Contoh: rig01"
+  exit 1
+fi
+
+if [[ "$(uname -m)" != "x86_64" ]]; then
+  echo "Script ini buat Linux x86_64. Arsitektur mesin ini: $(uname -m)"
+  exit 1
+fi
+
+for cmd in curl tar; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Perintah '$cmd' belum ada. Install dulu, contoh di Debian/Ubuntu:"
+    echo "  sudo apt update && sudo apt install -y curl tar ca-certificates"
+    exit 1
+  fi
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MINER_DIR="$SCRIPT_DIR/xmrig-qrl"
+MINER_BIN="$MINER_DIR/xmrig"
+
+if [[ ! -x "$MINER_BIN" ]]; then
+  echo "Download XMRig resmi dari GitHub xmrig/xmrig..."
+  mkdir -p "$MINER_DIR"
+
+  API_JSON="$(curl -fsSL https://api.github.com/repos/xmrig/xmrig/releases/latest || true)"
+  ASSET_URL=""
+  SUMS_URL=""
+
+  if [[ -n "$API_JSON" ]]; then
+    ASSET_URL="$(printf '%s\n' "$API_JSON" | grep '"browser_download_url":' | grep 'linux-static-x64\.tar\.gz"' | head -n 1 | cut -d '"' -f 4 || true)"
+    SUMS_URL="$(printf '%s\n' "$API_JSON" | grep '"browser_download_url":' | grep '/SHA256SUMS"' | head -n 1 | cut -d '"' -f 4 || true)"
+  fi
+
+  # Fallback kalau GitHub API lagi kena rate limit.
+  if [[ -z "$ASSET_URL" ]]; then
+    ASSET_URL="https://github.com/xmrig/xmrig/releases/download/v6.27.0/xmrig-6.27.0-linux-static-x64.tar.gz"
+    SUMS_URL="https://github.com/xmrig/xmrig/releases/download/v6.27.0/SHA256SUMS"
+  fi
+
+  ARCHIVE="$MINER_DIR/$(basename "$ASSET_URL")"
+  curl -fL "$ASSET_URL" -o "$ARCHIVE"
+
+  if [[ -n "$SUMS_URL" ]] && command -v sha256sum >/dev/null 2>&1; then
+    echo "Verifikasi checksum XMRig..."
+    curl -fsSL "$SUMS_URL" -o "$MINER_DIR/SHA256SUMS"
+    (cd "$MINER_DIR" && grep " \*$(basename "$ARCHIVE")\$" SHA256SUMS | sha256sum -c -)
+  fi
+
+  tar -xzf "$ARCHIVE" -C "$MINER_DIR" --strip-components=1
+  chmod +x "$MINER_BIN"
+fi
+
+ARGS=(
+  -a rx/0
+  -o "$POOL"
+  -u "$WALLET.$WORKER"
+  -p x
+  -k
+  --donate-level "$DONATE_LEVEL"
+)
+
+if [[ -n "$POOL_BACKUP" ]]; then
+  ARGS+=(-o "$POOL_BACKUP")
+fi
+
+if [[ "$THREADS" =~ ^[0-9]+$ ]] && (( THREADS > 0 )); then
+  ARGS+=(-t "$THREADS")
+fi
+
+# ---------- Mode performa maksimal ----------
+RANDOMX_MODE="${RANDOMX_MODE:-auto}"
+if [[ "$POWER" == "max" ]]; then
+  if [[ "$RANDOMX_MODE" == "auto" ]]; then
+    MEM_AVAILABLE_KB="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+    if [[ "$MEM_AVAILABLE_KB" =~ ^[0-9]+$ ]] && (( MEM_AVAILABLE_KB >= 3145728 )); then
+      # RAM cukup buat dataset RandomX fast mode (~2,3 GB).
+      RANDOMX_MODE="fast"
+    else
+      RANDOMX_MODE="light"
+    fi
+  fi
+  ARGS+=(
+    --cpu-priority=5
+    --cpu-max-threads-hint=100
+    --cpu-no-yield
+    --huge-pages-jit
+    --asm=auto
+    --randomx-mode="$RANDOMX_MODE"
+    --print-time=10
+  )
+fi
+
+# ---------- Tampilan log rapi ----------
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  USE_COLOR=1
+  C_RESET=$'\033[0m'
+  C_CYAN=$'\033[1;36m'
+  C_DIM=$'\033[2m'
+else
+  USE_COLOR=0
+  C_RESET=""
+  C_CYAN=""
+  C_DIM=""
+fi
+
+print_header() {
+  local wallet_short="${WALLET:0:10}...${WALLET: -6}"
+  local thread_label="otomatis"
+  local border
+  if [[ "$THREADS" =~ ^[0-9]+$ ]] && (( THREADS > 0 )); then
+    thread_label="$THREADS thread"
+  fi
+  printf -v border '%*s' 60 ''
+  border="${border// /═}"
+
+  printf '%s╔%s╗%s\n' "$C_CYAN" "$border" "$C_RESET"
+  printf '%s║  %-56s  ║%s\n' "$C_CYAN" 'QRL MINING - HeroMiners (RandomX)' "$C_RESET"
+  printf '%s╠%s╣%s\n' "$C_CYAN" "$border" "$C_RESET"
+  printf '║  %-56s  ║\n' "Wallet     : $wallet_short"
+  printf '║  %-56s  ║\n' "Worker     : $WORKER"
+  printf '║  %-56s  ║\n' "Pool utama : $POOL"
+  if [[ -n "$POOL_BACKUP" ]]; then
+    printf '║  %-56s  ║\n' "Pool backup: $POOL_BACKUP"
+  fi
+  printf '║  %-56s  ║\n' 'Algoritma  : rx/0'
+  printf '║  %-56s  ║\n' "Thread     : $thread_label"
+  if [[ "$POWER" == "max" ]]; then
+    printf '║  %-56s  ║\n' "Mode       : MAX POWER (RandomX $RANDOMX_MODE)"
+  else
+    printf '║  %-56s  ║\n' 'Mode       : normal'
+  fi
+  printf '%s╚%s╝%s\n' "$C_CYAN" "$border" "$C_RESET"
+  if [[ "$POWER" == "max" && "$EUID" -ne 0 ]]; then
+    printf '%sTips: jalankan dengan sudo di mesin sendiri buat huge pages + MSR mod, hashrate bisa naik lagi.%s\n' "$C_DIM" "$C_RESET"
+  fi
+  printf '%sCek worker di https://qrl.herominers.com setelah share pertama masuk.%s\n' "$C_DIM" "$C_RESET"
+  printf '%sStop mining: Ctrl+C%s\n\n' "$C_DIM" "$C_RESET"
+}
+
+format_log() {
+  awk -v color="$USE_COLOR" '
+    BEGIN {
+      if (color) {
+        reset = "\033[0m"; dim = "\033[2m"
+        green = "\033[1;32m"; red = "\033[1;31m"; yellow = "\033[1;33m"
+        cyan = "\033[1;36m"; magenta = "\033[1;35m"; blue = "\033[1;34m"
+      }
+    }
+    function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+    function squeeze(s) { gsub(/[[:space:]]+/, " ", s); return trim(s) }
+    function commas(n,   s, out) {
+      s = n ""; out = ""
+      while (length(s) > 3) {
+        out = "," substr(s, length(s) - 2) out
+        s = substr(s, 1, length(s) - 3)
+      }
+      return s out
+    }
+    function fmt_hash(v) {
+      if (v == "n/a" || v == "") return "n/a"
+      if (v + 0 >= 1000) return sprintf("%.2f kH/s", v / 1000)
+      return sprintf("%.1f H/s", v)
+    }
+    function show(time, icon, tag, tagcolor, msg) {
+      printf "%s[%s]%s %s %s%-6s%s %s\n", dim, time, reset, icon, tagcolor, tag, reset, msg
+      fflush()
+    }
+    {
+      line = $0
+      gsub(/\033\[[0-9;]*m/, "", line)
+
+      # Baris banner XMRig yang diawali "*": tampilkan yang penting saja.
+      if (line ~ /^\* /) {
+        clean = squeeze(substr(line, 3))
+        if (clean ~ /^(ABOUT|CPU|MEMORY|DONATE) /) {
+          split(clean, p, " ")
+          label = p[1]
+          sub(/^[^ ]+ /, "", clean)
+          show("--:--:--", "●", label, cyan, clean)
+        }
+        next
+      }
+
+      if (line !~ /^\[[0-9][0-9][0-9][0-9]-/) {
+        if (trim(line) != "") show("--:--:--", "●", "INFO", cyan, squeeze(line))
+        next
+      }
+
+      time = substr(line, 13, 8)
+      rest = trim(substr(line, 27))
+      category = rest
+      sub(/[[:space:]].*$/, "", category)
+      msg = squeeze(substr(rest, length(category) + 1))
+      split(msg, f, /[[:space:]]+/)
+
+      if (msg ~ /^speed /) {
+        detail = "60s " fmt_hash(f[4]) " · 15m " fmt_hash(f[5])
+        if (f[7] == "max") detail = detail " · max " fmt_hash(f[8])
+        show(time, "⚡", "HASH", green, fmt_hash(f[3]) "  (" detail ")")
+      } else if (msg ~ /^accepted /) {
+        count = f[2]; gsub(/[()]/, "", count); split(count, c, "/")
+        latency = f[5]; gsub(/\(/, "", latency)
+        show(time, "✓", "SHARE", green, "accepted #" c[1] " · diff " commas(f[4]) " · " latency " ms")
+      } else if (msg ~ /^rejected /) {
+        show(time, "✗", "SHARE", red, msg)
+      } else if (msg ~ /^new job /) {
+        show(time, "◆", "JOB", magenta, "diff " commas(f[6]) " · height " commas(f[10]) " · " f[4])
+      } else if (msg ~ /^use pool /) {
+        show(time, "◎", "POOL", blue, "terhubung ke " f[3])
+      } else if (msg ~ /error|failed|disconnect/) {
+        show(time, "✗", "ERROR", red, msg)
+      } else if (category == "randomx") {
+        show(time, "⚙", "INIT", yellow, msg)
+      } else if (category == "cpu") {
+        show(time, "●", "CPU", cyan, msg)
+      } else if (category == "miner") {
+        show(time, "●", "MINER", cyan, msg)
+      } else if (category == "net") {
+        show(time, "●", "NET", blue, msg)
+      } else {
+        show(time, "●", toupper(category), cyan, msg)
+      }
+    }
+  '
+}
+
+print_header
+
+if [[ "$LOG_STYLE" == "raw" ]] || ! command -v awk >/dev/null 2>&1; then
+  if [[ "$LOG_STYLE" != "raw" ]]; then
+    echo "awk tidak ada, pakai log standar XMRig."
+  fi
+  exec "$MINER_BIN" "${ARGS[@]}"
+fi
+
+MINER_CMD=("$MINER_BIN")
+if command -v stdbuf >/dev/null 2>&1; then
+  MINER_CMD=(stdbuf -oL -eL "$MINER_BIN")
+fi
+
+trap 'printf "\n⛔ Mining dihentikan.\n"; exit 130' INT TERM
+set +e
+"${MINER_CMD[@]}" "${ARGS[@]}" 2>&1 | format_log
+MINER_STATUS=${PIPESTATUS[0]}
+set -e
+trap - INT TERM
+
+printf '\nMiner berhenti (exit code %s).\n' "$MINER_STATUS"
+exit "$MINER_STATUS"
