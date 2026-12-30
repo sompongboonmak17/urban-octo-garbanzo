@@ -404,6 +404,8 @@ run_miner() {
       -u "$WALLET.$WORKER"
       -p x
       --cpu-threads "$THREADS"
+      --cpu-priority normal
+      --cpu-msr auto
     )
     if [[ -n "$POOL_BACKUP" && "$pool_host" != "$POOL_BACKUP" ]]; then
       args+=(-o "stratum+tcp://$POOL_BACKUP:$POOL_PORT" -u "$WALLET.$WORKER")
