@@ -1,0 +1,555 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Mining XELIS (XEL) CPU di HeroMiners pakai tnn-miner (BUKAN SRBMiner).
+# Algoritma: XelisHash v3. Linux x86_64.
+# Jalanin hanya di mesin/VPS milik sendiri yang memang mengizinkan mining.
+#
+# Wallet XELIS sudah dimasukkan ke script.
+# Contoh:
+#   chmod +x mining-xelis-herominers.sh
+#   ./mining-xelis-herominers.sh
+#
+# Nama worker acak otomatis tiap script dijalankan.
+# Kalau mau nama tetap: WORKER=rig01 ./mining-xelis-herominers.sh
+# Default thread = semua core, setara --threads $(nproc --all).
+# LOG_STYLE=raw buat log standar tnn-miner tanpa format ulang.
+
+WALLET="${WALLET:-xel:ns93l5nhjnwgkd6l3xrwf332prju6mupp94wle936acw5fsv4fnsqn7sfjy}"
+WORKER="${WORKER:-}"
+if [[ -z "$WORKER" ]]; then
+  RAND_HEX="$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -z "$RAND_HEX" ]]; then
+    RAND_HEX="$(printf '%04x%04x' "$RANDOM" "$RANDOM")"
+  fi
+  WORKER="rig-$RAND_HEX"
+fi
+POOL="${POOL:-de.xelis.gfwroute.com}"
+POOL_BACKUP="${POOL_BACKUP:-sg.xelis.gfwroute.com}"
+POOL_PORT="${POOL_PORT:-1225}"
+THREADS="${THREADS:-}"
+if [[ -z "$THREADS" ]]; then
+  THREADS="$(nproc --all 2>/dev/null || nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+fi
+LOG_STYLE="${LOG_STYLE:-pretty}"
+# NO_GPU=0 buat jalanin tnn-miner tanpa flag --no-gpu (diagnosis crash).
+NO_GPU="${NO_GPU:-1}"
+# Versi tnn-miner yang dipakai. Default 0.9.0 (di atas 0.6.1).
+# Ganti lewat TNN_VERSION=0.8.2 ./mining-xelis-herominers.sh
+TNN_VERSION="${TNN_VERSION:-0.9.0}"
+# Miner utama Amazing Miner CPU. Alternatif manual:
+# MINER=mango, MINER=hashpulse, MINER=tnn, atau MINER=bzminer.
+# AUTO_FALLBACK=1 buat pindah otomatis ke BzMiner kalau miner utama crash terus.
+MINER="${MINER:-amazing}"
+# URL arsip Amazing Miner Linux resmi (GitHub intellibreeze).
+AMAZING_URL="${AMAZING_URL:-https://github.com/intellibreeze/AmazingMiner/releases/download/v1.1.2/AmazingMiner-1.1.2-linux-x64.tar.xz}"
+# Mango cuma mau stratum TLS dan verifikasi sertifikat pool.
+# Buat host *.gfwroute.com, nama sertifikat yang dicek default diganti
+# ke *.herominers.com. Override: TLS_VERIFY_HOST=de.xelis.gfwroute.com
+TLS_VERIFY_HOST="${TLS_VERIFY_HOST:-}"
+AUTO_FALLBACK="${AUTO_FALLBACK:-0}"
+
+if [[ -z "$WALLET" || "$WALLET" == "ISI_WALLET_XELIS_KAMU" ]]; then
+  echo "Isi wallet XELIS dulu cok. Contoh:"
+  echo "  WALLET=xel:... $0"
+  exit 1
+fi
+
+if [[ "$WALLET" != xel:* ]]; then
+  echo "Wallet XELIS harus diawali 'xel:'. Cek lagi alamatnya cok."
+  exit 1
+fi
+
+if [[ ! "$WORKER" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  echo "WORKER cuma boleh huruf, angka, underscore, atau strip. Contoh: rig01"
+  exit 1
+fi
+
+if [[ "$(uname -m)" != "x86_64" ]]; then
+  echo "Script ini buat Linux x86_64. Arsitektur mesin ini: $(uname -m)"
+  exit 1
+fi
+
+for cmd in curl tar; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Perintah '$cmd' belum ada. Install dulu, contoh di Debian/Ubuntu:"
+    echo "  sudo apt update && sudo apt install -y curl tar ca-certificates"
+    exit 1
+  fi
+done
+
+SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
+if [[ -f "$SCRIPT_PATH" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+else
+  # Script dijalankan lewat pipe / bash -c, tidak ada file-nya.
+  SCRIPT_DIR="$PWD"
+fi
+MINER_DIR=""
+MINER_BIN=""
+CURRENT_MINER="$MINER"
+
+find_miner_bin() {
+  local dir="$1"
+  shift
+  local name candidate
+  for name in "$@"; do
+    if [[ -x "$dir/$name" ]]; then
+      MINER_BIN="$dir/$name"
+      return 0
+    fi
+  done
+  for name in "$@"; do
+    candidate="$(find "$dir" -maxdepth 3 -type f -name "$name" -perm /111 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$candidate" ]]; then
+      MINER_BIN="$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ensure_tnn() {
+  MINER_DIR="$SCRIPT_DIR/tnn-xelis"
+  local marker="$MINER_DIR/.tnn-version"
+  if find_miner_bin "$MINER_DIR" tnn-miner tnn-miner-cpu \
+     && [[ -f "$marker" && "$(cat "$marker")" == "$TNN_VERSION" ]]; then
+    return 0
+  fi
+  if [[ -d "$MINER_DIR" ]]; then
+    echo "tnn-miner lama dibersihkan, ganti ke v$TNN_VERSION..."
+    rm -rf "$MINER_DIR"
+  fi
+  echo "Download tnn-miner v$TNN_VERSION resmi dari GitLab Tritonn204/tnn-miner (file-nya agak besar)..."
+  mkdir -p "$MINER_DIR"
+
+  ASSET_URL=""
+  if [[ -n "$TNN_VERSION" ]]; then
+    ASSET_URL="https://gitlab.com/Tritonn204/tnn-miner/-/releases/v${TNN_VERSION}/downloads/Tnn-miner-amd64-v${TNN_VERSION}.tar.gz"
+  else
+    API_JSON="$(curl -fsSL 'https://gitlab.com/api/v4/projects/Tritonn204%2Ftnn-miner/releases/permalink/latest' || true)"
+    if [[ -n "$API_JSON" ]]; then
+      ASSET_URL="$(printf '%s' "$API_JSON" | grep -oE 'https://[^"]*(amd64|linux)[^"]*\.tar\.gz' | head -n 1 || true)"
+    fi
+    if [[ -z "$ASSET_URL" ]]; then
+      ASSET_URL="https://gitlab.com/Tritonn204/tnn-miner/-/releases/v0.9.0/downloads/Tnn-miner-amd64-v0.9.0.tar.gz"
+    fi
+  fi
+
+  ARCHIVE="$MINER_DIR/$(basename "$ASSET_URL")"
+  curl -fL "$ASSET_URL" -o "$ARCHIVE"
+  tar -xzf "$ARCHIVE" -C "$MINER_DIR"
+
+  if ! find_miner_bin "$MINER_DIR" tnn-miner tnn-miner-cpu; then
+    echo "Binary tnn-miner tidak ketemu setelah extract. Isi folder $MINER_DIR:"
+    ls -la "$MINER_DIR"
+    exit 1
+  fi
+  chmod +x "$MINER_BIN"
+  printf '%s' "$TNN_VERSION" > "$marker"
+}
+
+ensure_bzminer() {
+  MINER_DIR="$SCRIPT_DIR/bzminer-xelis"
+  if find_miner_bin "$MINER_DIR" bzminer; then
+    return 0
+  fi
+  echo "Download BzMiner resmi dari GitHub bzminer/bzminer..."
+  mkdir -p "$MINER_DIR"
+
+  local api_json asset_url archive
+  api_json="$(curl -fsSL 'https://api.github.com/repos/bzminer/bzminer/releases/latest' || true)"
+  asset_url=""
+  if [[ -n "$api_json" ]]; then
+    asset_url="$(printf '%s\n' "$api_json" | grep '"browser_download_url":' | grep '_linux\.tar\.gz"' | grep -v 'custom' | head -n 1 | cut -d '"' -f 4 || true)"
+  fi
+  if [[ -z "$asset_url" ]]; then
+    asset_url="https://github.com/bzminer/bzminer/releases/download/v101.01/bzminer_v101.01_linux.tar.gz"
+  fi
+
+  archive="$MINER_DIR/$(basename "$asset_url")"
+  curl -fL "$asset_url" -o "$archive"
+  tar -xzf "$archive" -C "$MINER_DIR"
+
+  if ! find_miner_bin "$MINER_DIR" bzminer; then
+    echo "Binary bzminer tidak ketemu setelah extract. Isi folder $MINER_DIR:"
+    ls -la "$MINER_DIR"
+    exit 1
+  fi
+  chmod +x "$MINER_BIN"
+}
+
+ensure_hashpulse() {
+  MINER_DIR="$SCRIPT_DIR/hashpulse-xelis"
+  # Commit HashPulse 2.0.0 yang dipakai, biar binary-nya tidak berubah diam-diam.
+  local commit="72fe7ac6f5318c1da915ed9b12656f9e401fddbf"
+  local marker="$MINER_DIR/.hashpulse-commit"
+  if find_miner_bin "$MINER_DIR" HashPulse-linux-x86_64 \
+     && [[ -f "$marker" && "$(cat "$marker")" == "$commit" ]]; then
+    return 0
+  fi
+  if [[ -d "$MINER_DIR" ]]; then
+    rm -rf "$MINER_DIR"
+  fi
+  echo "Download HashPulse CPU (static musl) dari GitHub Aw3n/HashPulse_Miner..."
+  mkdir -p "$MINER_DIR"
+  curl -fL "https://raw.githubusercontent.com/Aw3n/HashPulse_Miner/$commit/HashPulse-linux-x86_64" \
+    -o "$MINER_DIR/HashPulse-linux-x86_64"
+  chmod +x "$MINER_DIR/HashPulse-linux-x86_64"
+  if ! find_miner_bin "$MINER_DIR" HashPulse-linux-x86_64; then
+    echo "Binary HashPulse tidak ketemu setelah download. Isi folder $MINER_DIR:"
+    ls -la "$MINER_DIR"
+    exit 1
+  fi
+  printf '%s' "$commit" > "$marker"
+}
+
+ensure_mango() {
+  MINER_DIR="$SCRIPT_DIR/mango-xelis"
+  local version="v2026.12.11"
+  local sha256="699ae9d0f2e681683e5168bcb1e4aa97be49912a91bce6e33ab18c28067782d5"
+  local marker="$MINER_DIR/.mango-version"
+  if find_miner_bin "$MINER_DIR" xelis-miner-mango-linux-amd64 \
+     && [[ -f "$marker" && "$(cat "$marker")" == "$version" ]]; then
+    return 0
+  fi
+  if [[ -d "$MINER_DIR" ]]; then
+    rm -rf "$MINER_DIR"
+  fi
+  echo "Download xelis-miner-mango CPU $version dari GitHub MangguoTech/mango-miners..."
+  mkdir -p "$MINER_DIR"
+  curl -fL "https://github.com/MangguoTech/mango-miners/releases/download/$version/xelis-miner-mango-linux-amd64" \
+    -o "$MINER_DIR/xelis-miner-mango-linux-amd64"
+  if command -v sha256sum >/dev/null 2>&1; then
+    if ! printf '%s  %s\n' "$sha256" "$MINER_DIR/xelis-miner-mango-linux-amd64" | sha256sum -c - >/dev/null; then
+      echo "Checksum xelis-miner-mango tidak cocok. Download dibatalkan."
+      rm -rf "$MINER_DIR"
+      exit 1
+    fi
+    echo "Checksum xelis-miner-mango cocok."
+  fi
+  chmod +x "$MINER_DIR/xelis-miner-mango-linux-amd64"
+  if ! find_miner_bin "$MINER_DIR" xelis-miner-mango-linux-amd64; then
+    echo "Binary xelis-miner-mango tidak ketemu setelah download. Isi folder $MINER_DIR:"
+    ls -la "$MINER_DIR"
+    exit 1
+  fi
+  printf '%s' "$version" > "$marker"
+}
+
+ensure_amazing() {
+  MINER_DIR="$SCRIPT_DIR/amazing-xelis"
+  local marker="$MINER_DIR/.amazing-archive"
+  local want_archive
+  want_archive="$(basename "$AMAZING_URL")"
+  if [[ -f "$marker" && "$(cat "$marker" 2>/dev/null)" != "$want_archive" ]]; then
+    rm -rf "$MINER_DIR"
+  fi
+  if find_miner_bin "$MINER_DIR" amazingminer; then
+    return 0
+  fi
+  echo "Download Amazing Miner Linux resmi dari awesomeminer.com..."
+  mkdir -p "$MINER_DIR"
+
+  local base="https://www.awesomeminer.com"
+  local asset_url="$AMAZING_URL" page href
+  if [[ -z "$asset_url" ]]; then
+    for page in "$base/amazingminer" "$base/download"; do
+      href="$(curl -fsSL "$page" 2>/dev/null | grep -oE 'href="[^"]*AmazingMiner-[^"]*-linux-x64\.tar\.xz"' | head -n 1 | cut -d '"' -f 2 || true)"
+      if [[ -n "$href" ]]; then
+        case "$href" in
+          http://*|https://*) asset_url="$href" ;;
+          /*) asset_url="$base$href" ;;
+          *) asset_url="$base/$href" ;;
+        esac
+        break
+      fi
+    done
+  fi
+
+  if [[ -z "$asset_url" ]]; then
+    echo "Link download Amazing Miner Linux tidak ketemu otomatis."
+    echo "Download manual AmazingMiner-<versi>-linux-x64.tar.xz dari $base/amazingminer"
+    echo "lalu extract isinya ke folder: $MINER_DIR"
+    echo "Atau jalanin lagi dengan: AMAZING_URL=<url-arsip> ./mining-xelis-herominers.sh"
+    exit 1
+  fi
+
+  local archive="$MINER_DIR/$(basename "$asset_url")"
+  curl -fL "$asset_url" -o "$archive"
+
+  local sums_url="${asset_url%/*}/SHA256SUMS.txt"
+  if curl -fsSL "$sums_url" -o "$MINER_DIR/SHA256SUMS.txt" 2>/dev/null \
+     && command -v sha256sum >/dev/null 2>&1; then
+    if (cd "$MINER_DIR" && sha256sum -c SHA256SUMS.txt --ignore-missing >/dev/null 2>&1); then
+      echo "Checksum Amazing Miner cocok."
+    else
+      echo "Checksum Amazing Miner tidak cocok atau tidak terdaftar. Download dibatalkan."
+      rm -rf "$MINER_DIR"
+      exit 1
+    fi
+  fi
+
+  tar -xJf "$archive" -C "$MINER_DIR"
+  if ! find_miner_bin "$MINER_DIR" amazingminer; then
+    echo "Binary amazingminer tidak ketemu setelah extract. Isi folder $MINER_DIR:"
+    ls -la "$MINER_DIR"
+    exit 1
+  fi
+  chmod +x "$MINER_BIN"
+  printf '%s' "$(basename "$archive")" > "$marker"
+}
+
+ensure_miner() {
+  case "$CURRENT_MINER" in
+    bzminer) ensure_bzminer ;;
+    tnn) ensure_tnn ;;
+    hashpulse) ensure_hashpulse ;;
+    mango) ensure_mango ;;
+    *)
+      CURRENT_MINER="amazing"
+      ensure_amazing
+      ;;
+  esac
+}
+
+# ---------- Tampilan log rapi ----------
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  USE_COLOR=1
+  C_RESET=$'\033[0m'
+  C_CYAN=$'\033[1;36m'
+  C_DIM=$'\033[2m'
+else
+  USE_COLOR=0
+  C_RESET=""
+  C_CYAN=""
+  C_DIM=""
+fi
+
+print_header() {
+  local wallet_short="${WALLET:0:14}...${WALLET: -6}"
+  local border
+  printf -v border '%*s' 60 ''
+  border="${border// /═}"
+
+  printf '%s╔%s╗%s\n' "$C_CYAN" "$border" "$C_RESET"
+  local miner_label="Amazing Miner CPU"
+  if [[ "$CURRENT_MINER" == "bzminer" ]]; then
+    miner_label="BzMiner"
+  elif [[ "$CURRENT_MINER" == "tnn" ]]; then
+    miner_label="tnn-miner v$TNN_VERSION"
+  elif [[ "$CURRENT_MINER" == "hashpulse" ]]; then
+    miner_label="HashPulse CPU"
+  elif [[ "$CURRENT_MINER" == "mango" ]]; then
+    miner_label="xelis-miner-mango CPU"
+  fi
+  printf '%s║  %-56s  ║%s\n' "$C_CYAN" "XELIS MINING CPU - HeroMiners ($miner_label)" "$C_RESET"
+  printf '%s╠%s╣%s\n' "$C_CYAN" "$border" "$C_RESET"
+  printf '║  %-56s  ║\n' "Wallet     : $wallet_short"
+  printf '║  %-56s  ║\n' "Worker     : $WORKER"
+  printf '║  %-56s  ║\n' "Pool utama : $POOL:$POOL_PORT"
+  if [[ -n "$POOL_BACKUP" ]]; then
+    printf '║  %-56s  ║\n' "Pool backup: $POOL_BACKUP:$POOL_PORT"
+  fi
+  printf '║  %-56s  ║\n' 'Algoritma  : xelishashv3 (CPU only)'
+  printf '║  %-56s  ║\n' "Thread     : $THREADS thread (nproc --all)"
+  printf '%s╚%s╝%s\n' "$C_CYAN" "$border" "$C_RESET"
+  printf '%sCek worker di https://xelis.herominers.com setelah share pertama masuk.%s\n' "$C_DIM" "$C_RESET"
+  printf '%sStop mining: Ctrl+C%s\n\n' "$C_DIM" "$C_RESET"
+}
+
+format_log() {
+  awk -v color="$USE_COLOR" '
+    BEGIN {
+      if (color) {
+        reset = "\033[0m"; dim = "\033[2m"
+        green = "\033[1;32m"; red = "\033[1;31m"; yellow = "\033[1;33m"
+        cyan = "\033[1;36m"; magenta = "\033[1;35m"; blue = "\033[1;34m"
+      }
+    }
+    function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+    function squeeze(s) { gsub(/[[:space:]]+/, " ", s); return trim(s) }
+    function show(icon, tag, tagcolor, msg,   ts) {
+      ts = strftime("%H:%M:%S")
+      printf "%s[%s]%s %s %s%-6s%s %s\n", dim, ts, reset, icon, tagcolor, tag, reset, msg
+      fflush()
+    }
+    {
+      line = $0
+      gsub(/\033\[[0-9;]*m/, "", line)
+      clean = squeeze(line)
+      if (clean == "") next
+      lower = tolower(clean)
+      if (lower ~ /accepted|share.*(ok|valid)/) {
+        show("✓", "SHARE", green, clean)
+      } else if (lower ~ /rejected|error|failed|disconnect|invalid/) {
+        show("✗", "ERROR", red, clean)
+      } else if (lower ~ /hashrate|h\/s|kh\/s|mh\/s/) {
+        show("⚡", "HASH", green, clean)
+      } else if (lower ~ /new job|job|difficulty|target/) {
+        show("◆", "JOB", magenta, clean)
+      } else if (lower ~ /connect|pool|stratum|login|authorized/) {
+        show("◎", "POOL", blue, clean)
+      } else if (lower ~ /thread|affinity|huge|memory|init/) {
+        show("⚙", "INIT", yellow, clean)
+      } else {
+        show("●", "INFO", cyan, clean)
+      }
+    }
+  '
+}
+
+run_miner() {
+  local pool_host="$1"
+  local args=()
+  if [[ "$CURRENT_MINER" == "amazing" ]]; then
+    args=(
+      -a xelishashv3
+      -d cpu
+      -o "stratum+tcp://$pool_host:$POOL_PORT"
+      -u "$WALLET.$WORKER"
+      -p x
+      --cpu-threads "$THREADS"
+      --cpu-priority normal
+      --cpu-msr auto
+    )
+    if [[ -n "$POOL_BACKUP" && "$pool_host" != "$POOL_BACKUP" ]]; then
+      args+=(-o "stratum+tcp://$POOL_BACKUP:$POOL_PORT" -u "$WALLET.$WORKER")
+    elif [[ -n "$POOL_BACKUP" && "$pool_host" == "$POOL_BACKUP" ]]; then
+      args+=(-o "stratum+tcp://$POOL:$POOL_PORT" -u "$WALLET.$WORKER")
+    fi
+  elif [[ "$CURRENT_MINER" == "mango" ]]; then
+    # Mango hanya menerima stratum TLS. Host gfwroute dicek sertifikatnya
+    # sebagai host herominers yang setara, kecuali dioverride manual.
+    local verify_host="$TLS_VERIFY_HOST"
+    if [[ -z "$verify_host" ]]; then
+      verify_host="${pool_host/.gfwroute.com/.herominers.com}"
+    fi
+    args=(
+      --xel-v3
+      --daemon-address "stratum+ssl://$pool_host"
+      --port "$POOL_PORT"
+      --tls-verify-host "$verify_host"
+      --wallet "$WALLET"
+      --worker "$WORKER"
+      --password x
+      --threads "$THREADS"
+      --report-interval 10
+    )
+  elif [[ "$CURRENT_MINER" == "hashpulse" ]]; then
+    args=(
+      --coin xelis
+      --pool "stratum+tcp://$pool_host:$POOL_PORT"
+      --address "$WALLET"
+      --worker "$WORKER"
+      --threads "$THREADS"
+    )
+  elif [[ "$CURRENT_MINER" == "bzminer" ]]; then
+    args=(
+      -a xelis
+      -p "stratum+tcp://$pool_host:$POOL_PORT"
+      -w "$WALLET"
+      --worker "$WORKER"
+      --cpu
+      --cpu_threads "$THREADS"
+    )
+    if [[ -n "$POOL_BACKUP" && "$pool_host" != "$POOL_BACKUP" ]]; then
+      args+=(-p "stratum+tcp://$POOL_BACKUP:$POOL_PORT")
+    elif [[ -n "$POOL_BACKUP" && "$pool_host" == "$POOL_BACKUP" ]]; then
+      args+=(-p "stratum+tcp://$POOL:$POOL_PORT")
+    fi
+  else
+    args=(
+      --xel-v3
+      --daemon-address "stratum+tcp://$pool_host"
+      --port "$POOL_PORT"
+      --wallet "$WALLET"
+      --worker-name "$WORKER"
+      --password x
+      --threads "$THREADS"
+    )
+    if [[ "$NO_GPU" == "1" ]]; then
+      args+=(--no-gpu)
+    fi
+  fi
+
+  # Jalanin dari folder miner + sertakan library bawaan paketnya kalau ada,
+  # biar binary tidak salah ambil library sistem yang tidak cocok.
+  local lib_path="$MINER_DIR:$MINER_DIR/libs:${LD_LIBRARY_PATH:-}"
+
+  # LD_PRELOAD di environment mesin bisa bikin tnn-miner crash
+  # (free(): invalid pointer) dan BzMiner menolak jalan karena integrity
+  # check-nya. Bersihkan khusus buat proses miner, sesuai pesan miner-nya.
+  if [[ "$LOG_STYLE" == "raw" ]] || ! command -v awk >/dev/null 2>&1; then
+    (cd "$MINER_DIR" && env -u LD_PRELOAD "LD_LIBRARY_PATH=$lib_path" "$MINER_BIN" "${args[@]}")
+    return $?
+  fi
+
+  # Jangan pakai stdbuf: stdbuf menyuntikkan libstdbuf lewat LD_PRELOAD,
+  # yang bikin BzMiner kena integrity check dan tnn-miner bisa crash.
+  local miner_cmd=(env -u LD_PRELOAD "LD_LIBRARY_PATH=$lib_path" "$MINER_BIN")
+  set +e
+  (cd "$MINER_DIR" && "${miner_cmd[@]}" "${args[@]}") 2>&1 | format_log
+  local status=${PIPESTATUS[0]}
+  return "$status"
+}
+
+ensure_miner
+print_header
+
+trap 'printf "\n⛔ Mining dihentikan.\n"; exit 130' INT TERM
+
+CURRENT_POOL="$POOL"
+FAST_CRASHES=0
+while true; do
+  START_SECONDS=$SECONDS
+  set +e
+  run_miner "$CURRENT_POOL"
+  STATUS=$?
+  set -e
+  RUNTIME=$((SECONDS - START_SECONDS))
+
+  if [[ "$STATUS" -eq 0 && "$RUNTIME" -ge 20 ]]; then
+    break
+  fi
+
+  # Miner yang berhenti sendiri dalam hitungan detik (termasuk exit 0
+  # karena diblokir integrity check) dihitung crash juga.
+  if (( RUNTIME < 20 )); then
+    FAST_CRASHES=$((FAST_CRASHES + 1))
+  else
+    FAST_CRASHES=0
+  fi
+
+  if (( FAST_CRASHES >= 2 )); then
+    if [[ "$CURRENT_MINER" != "bzminer" && "$AUTO_FALLBACK" == "1" ]]; then
+      echo "Miner utama crash terus (exit code $STATUS), pindah ke BzMiner CPU..."
+      CURRENT_MINER="bzminer"
+      ensure_miner
+      FAST_CRASHES=0
+      CURRENT_POOL="$POOL"
+      continue
+    fi
+    echo "Miner crash terus dalam waktu singkat (exit code $STATUS). Berhenti biar tidak loop selamanya."
+    echo "Coba: THREADS=1 ./mining-xelis-herominers.sh, atau paste log di atas baris crash-nya."
+    if [[ "$STATUS" -eq 0 ]]; then
+      exit 1
+    fi
+    exit "$STATUS"
+  fi
+
+  if [[ -n "$POOL_BACKUP" && "$CURRENT_POOL" == "$POOL" ]]; then
+    echo "Pool utama bermasalah (exit code $STATUS), pindah ke pool backup $POOL_BACKUP:$POOL_PORT dalam 5 detik..."
+    CURRENT_POOL="$POOL_BACKUP"
+  elif [[ -n "$POOL_BACKUP" && "$CURRENT_POOL" == "$POOL_BACKUP" ]]; then
+    echo "Pool backup bermasalah (exit code $STATUS), balik ke pool utama $POOL:$POOL_PORT dalam 10 detik..."
+    CURRENT_POOL="$POOL"
+    sleep 5
+  else
+    echo "Miner berhenti (exit code $STATUS), restart dalam 5 detik..."
+  fi
+  sleep 5
+done
+
+trap - INT TERM
+echo "Miner berhenti."
